@@ -414,6 +414,70 @@ def send_email(subject: str, body: str) -> None:
         s.send_message(msg)
 
 
+MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def parse_deadline(value: str, today: datetime.date):
+    """Best-effort deadline -> date. No year given: next occurrence on/after today."""
+    text = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", value or "", flags=re.I)
+    iso = re.search(r"\b((?:19|20)\d{2})-(\d{1,2})-(\d{1,2})\b", text)
+    if iso:
+        y, m, d = int(iso.group(1)), int(iso.group(2)), int(iso.group(3))
+    else:
+        md = re.search(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:\s*,?\s*((?:19|20)\d{2}))?\b", text)
+        if md and md.group(1)[:3].lower() in MONTHS:
+            m, d = MONTHS[md.group(1)[:3].lower()], int(md.group(2))
+            y = int(md.group(3)) if md.group(3) else None
+        else:
+            num = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", text)
+            if not num:
+                return None
+            m, d = int(num.group(1)), int(num.group(2))
+            y = int(num.group(3)) if num.group(3) else None
+            if y is not None and y < 100:
+                y += 2000
+    try:
+        if y is None:
+            y = today.year
+            if datetime.date(y, m, d) < today:
+                y += 1
+        return datetime.date(y, m, d)
+    except ValueError:
+        return None
+
+
+def sort_sheet(ws, headers, col, today) -> bool:
+    """Reorder program rows: dated deadlines (soonest first), then rows with partial
+    info, then rows with no 2027 info yet. Returns True if the order changed."""
+    data = ws.get_all_values()
+    width = len(headers)
+    rows = [r + [""] * (width - len(r)) for r in data[1:]]
+    rows = [r for r in rows if r[col["program name"]].strip()]
+
+    def has(r, h):
+        return h in col and norm(r[col[h]]) not in ("", "n/a")
+
+    def key(item):
+        idx, r = item
+        d = parse_deadline(r[col["deadline"]], today) if "deadline" in col else None
+        if d:
+            return (0, 0 if d >= today else 1, d, idx)
+        if any(has(r, h) for h in ("stipend", "dates", "expected release")):
+            return (1, 0, datetime.date.max, idx)
+        return (2, 0, datetime.date.max, idx)
+
+    ordered = [r for _, r in sorted(enumerate(rows), key=key)]
+    if ordered == rows:
+        return False
+    ws.update(
+        range_name=f"A2:{rowcol_to_a1(len(ordered) + 1, width)}",
+        values=ordered,
+        value_input_option="RAW",
+    )
+    return True
+
+
 def main() -> None:
     gc = gspread.service_account_from_dict(load_service_account())
     ws = gc.open_by_key(os.environ["SHEET_ID"]).sheet1
@@ -509,10 +573,15 @@ def main() -> None:
         opening_date_reached = opening_date_reached or application_date_has_arrived(
             application_open_date, today
         )
+        deadline_posted = norm(result.get("deadline") or "") not in ("", "n/a")
         if result.get("applications_open") or opening_date_reached:
             release = "Out Now"
+        elif application_open_date:
+            release = application_open_date  # announced future opening date
+        elif deadline_posted:
+            release = "Out Now"  # a posted deadline means the application is out
         else:
-            release = application_open_date
+            release = ""
         if release and norm(row[col["expected release"]]) != norm(release):
             updates.append({
                 "range": rowcol_to_a1(row_num, col["expected release"] + 1),
@@ -533,6 +602,13 @@ def main() -> None:
             updates.append({"range": rowcol_to_a1(row_num, col["last updated"] + 1), "values": [[today.isoformat()]]})
         ws.batch_update(updates, value_input_option="RAW")
         found.append(f"{name}\n" + "\n".join(lines) + f"\n  source: {result.get('source_url', '')}")
+
+    if found or opening_alerts:
+        try:
+            if sort_sheet(ws, headers, col, today):
+                print("Sheet re-sorted by deadline.")
+        except Exception as e:
+            errors.append(f"Could not re-sort the sheet: {e}")
 
     force = os.environ.get("FORCE_EMAIL") == "1"  # manual test runs
     weekly_digest = (
